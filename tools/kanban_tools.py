@@ -197,7 +197,15 @@ def _attach_usage_metrics(task_id: str, metadata: Optional[dict], /, *, ended_at
         runtime_agent = kw.get("runtime_agent") or kw.get("agent")
         session_db = kw.get("session_db") or getattr(runtime_agent, "_session_db", None)
         if session_db is None:
-            return metadata
+            # Some dispatcher-spawned CLI paths do not retain the agent's
+            # private SessionDB on the tool context. Re-open the profile-local
+            # store through the supported SessionDB API so terminal handoffs
+            # still carry positive machine-owned metrics.
+            try:
+                from hermes_state import SessionDB
+                session_db = SessionDB()
+            except Exception:
+                return metadata
         run_id = _worker_run_id(task_id)
         conn = kw.get("conn")
         run_started_at = kw.get("run_started_at")
