@@ -474,6 +474,7 @@ from hermes_cli.subcommands.dashboard import build_dashboard_parser
 from hermes_cli.subcommands.gui import build_gui_parser
 from hermes_cli.subcommands.logs import build_logs_parser
 from hermes_cli.subcommands.prompt_size import build_prompt_size_parser
+from hermes_cli.subcommands.usage import build_usage_parser
 from hermes_cli.subcommands.memory import build_memory_parser
 from hermes_cli.subcommands.acp import build_acp_parser
 from hermes_cli.subcommands.tools import build_tools_parser
@@ -5352,6 +5353,92 @@ def cmd_status(args):
     from hermes_cli.status import show_status
 
     show_status(args)
+
+
+def cmd_usage(args):
+    """Show a serializable local-session/provider-quota usage report."""
+    import sqlite3
+    import time
+
+    from agent.account_usage import fetch_account_usage
+    from agent.usage_reporting import (
+        QuotaSnapshotStore,
+        build_usage_report,
+        opaque_fingerprint,
+        render_usage_report,
+        report_json,
+        weekly_window,
+    )
+    from hermes_cli.config import get_hermes_home
+
+    db_path = get_hermes_home() / "state.db"
+    session_id = getattr(args, "session", None)
+    session = None
+    routes = []
+    try:
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            if session_id:
+                session = conn.execute(
+                    "SELECT * FROM sessions WHERE id = ? OR id LIKE ? ORDER BY started_at DESC LIMIT 1",
+                    (session_id, f"{session_id}%"),
+                ).fetchone()
+            else:
+                session = conn.execute("SELECT * FROM sessions ORDER BY started_at DESC LIMIT 1").fetchone()
+            if session:
+                rows = conn.execute(
+                    "SELECT billing_provider, billing_base_url, model, "
+                    "SUM(api_call_count) api_calls, SUM(input_tokens + output_tokens + "
+                    "cache_read_tokens + cache_write_tokens + reasoning_tokens) total_tokens "
+                    "FROM session_model_usage WHERE session_id = ? GROUP BY billing_provider, billing_base_url, model",
+                    (session["id"],),
+                ).fetchall()
+                routes = [dict(row) for row in rows]
+                if not routes:
+                    routes = [{
+                        "billing_provider": session["billing_provider"] or "",
+                        "billing_base_url": session["billing_base_url"] or "",
+                        "model": session["model"] or "unknown",
+                        "api_calls": int(session["api_call_count"] or 0),
+                        "total_tokens": sum(int(session[key] or 0) for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")),
+                    }]
+    except (OSError, sqlite3.Error):
+        session = None
+
+    if session:
+        total_tokens = sum(int(route.get("total_tokens") or 0) for route in routes)
+        session_data = {"id": session["id"], "total_tokens": total_tokens, "api_calls": sum(int(route.get("api_calls") or 0) for route in routes)}
+        providers = {str(route.get("billing_provider") or "").strip().lower() for route in routes if route.get("billing_provider")}
+    else:
+        session_data = None
+        providers = set()
+
+    provider = next(iter(providers), None) if len(providers) == 1 else None
+    base_url = next((route.get("billing_base_url") for route in routes if route.get("billing_provider") == provider), None)
+    snapshot = fetch_account_usage(provider, base_url=base_url) if provider else None
+    quota = weekly_window(snapshot)
+    if quota:
+        quota["fetched_at"] = time.time()
+        quota["fingerprint"] = opaque_fingerprint(provider, base_url, snapshot.source if snapshot else None)
+    store = QuotaSnapshotStore(get_hermes_home() / "usage-quota-snapshots.json")
+    prior = store.get(session_data["id"]) if session_data else {}
+    if session_data and quota:
+        if not prior.get("start"):
+            store.record(session_data["id"], "start", quota)
+        store.record(session_data["id"], "end", quota)
+    report = build_usage_report(
+        snapshot=snapshot,
+        session=session_data,
+        route_breakdown=(
+            {"provider": route.get("billing_provider"), "model": route.get("model"), "total_tokens": int(route.get("total_tokens") or 0), "api_calls": int(route.get("api_calls") or 0)}
+            for route in routes
+        ),
+        start_quota=prior.get("start"),
+        end_quota=quota,
+        now=time.time(),
+    )
+    print(report_json(report) if getattr(args, "json", False) else render_usage_report(report))
+    return 0
 
 
 def cmd_cron(args):
@@ -13838,6 +13925,7 @@ def main():
     # prompt-size command  (parser built in hermes_cli/subcommands/prompt_size.py)
     # =========================================================================
     build_prompt_size_parser(subparsers, cmd_prompt_size=cmd_prompt_size)
+    build_usage_parser(subparsers, cmd_usage=cmd_usage)
 
     # =========================================================================
     # Parse and execute

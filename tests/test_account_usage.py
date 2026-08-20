@@ -89,7 +89,7 @@ def test_fetch_account_usage_codex(monkeypatch):
     assert snapshot is not None
     assert snapshot.plan == "Pro"
     assert len(snapshot.windows) == 2
-    assert snapshot.windows[0].label == "Session"
+    assert snapshot.windows[0].label == "5h account window"
     assert snapshot.windows[0].used_percent == 15.0
     assert snapshot.windows[0].reset_at == datetime.fromtimestamp(1_900_000_000, tz=timezone.utc)
     assert "Credits balance: $12.50" in snapshot.details
@@ -103,7 +103,7 @@ def test_render_account_usage_lines_includes_reset_and_provider():
         plan="Pro",
         windows=(
             AccountUsageWindow(
-                label="Session",
+                label="5h account window",
                 used_percent=25,
                 reset_at=datetime.now(timezone.utc),
             ),
@@ -114,7 +114,7 @@ def test_render_account_usage_lines_includes_reset_and_provider():
 
     assert lines[0] == "📈 Account limits"
     assert "openai-codex (Pro)" in lines[1]
-    assert "Session: 75% remaining (25% used)" in lines[2]
+    assert "5h account window: 75% remaining (25% used)" in lines[2]
     assert "Credits balance: $9.99" in lines[3]
 
 

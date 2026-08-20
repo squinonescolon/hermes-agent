@@ -1,0 +1,73 @@
+from datetime import datetime, timezone
+
+from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+from agent.usage_reporting import (
+    build_usage_report,
+    observed_weekly_delta,
+    opaque_fingerprint,
+    render_usage_report,
+    session_counters_from_agent,
+)
+
+
+def quota(used, *, fetched=1000, reset="reset", fingerprint="opaque"):
+    return {"used_percent": used, "fetched_at": fetched, "reset_at": reset, "fingerprint": fingerprint}
+
+
+def test_report_keeps_session_tokens_separate_from_provider_quota():
+    snapshot = AccountUsageSnapshot(
+        provider="openai-codex",
+        source="fixture",
+        fetched_at=datetime.now(timezone.utc),
+        windows=(
+            AccountUsageWindow("5h account window", 25),
+            AccountUsageWindow("Weekly account window", 40),
+        ),
+    )
+    report = build_usage_report(snapshot=snapshot, session={"total_tokens": 1234})
+    assert report["session"]["total_tokens"] == 1234
+    assert report["windows"][1]["used_percent"] == 40
+    assert "Session tokens: 1,234" in render_usage_report(report)
+    assert "5h account window: 25% used / 75% remaining" in render_usage_report(report)
+
+
+def test_active_agent_counters_are_projected_without_network_data():
+    class Agent:
+        session_input_tokens = 12
+        session_output_tokens = 8
+        session_total_tokens = 20
+        session_api_calls = 2
+
+    counters = session_counters_from_agent(Agent())
+    assert counters["total_tokens"] == 20
+    assert counters["api_calls"] == 2
+
+
+def test_delta_suppresses_unsafe_comparisons():
+    assert observed_weekly_delta(quota(10, fetched=1050), quota(20, fetched=1050), now=1100) == {"percentage_points": 10.0, "label": "Observed weekly account-window change while this session ran", "attributable": False, "note": "Not exclusively attributable to this Hermes session."}
+    assert observed_weekly_delta(quota(10), quota(20, fingerprint="changed"), now=1100) is None
+    assert observed_weekly_delta(quota(20), quota(10), now=1100) is None
+    assert observed_weekly_delta(quota(10), quota(20, reset="new"), now=1100) is None
+    assert observed_weekly_delta(quota(10, fetched=0), quota(20), now=2000) is None
+    assert observed_weekly_delta(quota("bad"), quota(20), now=1100) is None
+
+
+def test_opaque_fingerprint_does_not_expose_input():
+    token = "Bearer secret-token-do-not-print"
+    fingerprint = opaque_fingerprint(token)
+    assert fingerprint is not None
+    assert token not in fingerprint
+    assert len(fingerprint) == 16
+
+
+def test_mixed_provider_routes_are_explicit():
+    report = build_usage_report(
+        snapshot=None,
+        session={"total_tokens": 30},
+        route_breakdown=(
+            {"provider": "openrouter", "total_tokens": 10},
+            {"provider": "anthropic", "total_tokens": 20},
+        ),
+    )
+    assert len(report["route_breakdown"]) == 2
+    assert "Route/provider breakdown:" in render_usage_report(report)
