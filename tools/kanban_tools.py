@@ -183,6 +183,10 @@ def _stamp_worker_session_metadata(
 def _attach_usage_metrics(task_id: str, metadata: Optional[dict], *, ended_at: Any = None,
                           **kw) -> Optional[dict]:
     """Best-effort machine-owned lifecycle metrics, not model-authored prose."""
+    # Tool dispatch may also forward the explicit task_id in ``kw``.  The
+    # positional task id above is authoritative; discard the duplicate before
+    # forwarding lifecycle context to avoid binding it twice at call sites.
+    kw.pop("task_id", None)
     if os.environ.get("HERMES_KANBAN_TASK") != task_id:
         return metadata
     session_id = os.environ.get("HERMES_SESSION_ID")
