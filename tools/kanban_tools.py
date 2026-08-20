@@ -180,7 +180,7 @@ def _stamp_worker_session_metadata(
     return stamped
 
 
-def _attach_usage_metrics(task_id: str, metadata: Optional[dict], *, ended_at: Any = None,
+def _attach_usage_metrics(task_id: str, metadata: Optional[dict], /, *, ended_at: Any = None,
                           **kw) -> Optional[dict]:
     """Best-effort machine-owned lifecycle metrics, not model-authored prose."""
     # Tool dispatch may also forward the explicit task_id in ``kw``.  The
