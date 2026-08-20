@@ -1690,6 +1690,34 @@ def init_agent(
     
     # SQLite session store (optional -- provided by CLI or gateway)
     agent._session_db = session_db
+    # Dispatcher-owned workers capture the provider baseline only after the
+    # runtime provider has been canonicalized above.  The board run row is the
+    # authoritative lifecycle clock; do not substitute tool-call timestamps.
+    agent._kanban_run_started_at = None
+    if os.environ.get("HERMES_KANBAN_TASK") and os.environ.get("HERMES_KANBAN_RUN_ID"):
+        try:
+            from hermes_cli import kanban_db as _kanban_db
+            _run_id = int(os.environ["HERMES_KANBAN_RUN_ID"])
+            _conn = _kanban_db.connect()
+            try:
+                _row = _conn.execute(
+                    "SELECT started_at FROM task_runs WHERE id=? AND task_id=?",
+                    (_run_id, os.environ["HERMES_KANBAN_TASK"]),
+                ).fetchone()
+                agent._kanban_run_started_at = _row[0] if _row else None
+            finally:
+                _conn.close()
+            from agent.usage_reporting import capture_lifecycle_start
+            capture_lifecycle_start(
+                task_id=os.environ["HERMES_KANBAN_TASK"],
+                session_id=agent.session_id,
+                run_id=_run_id,
+                provider=agent.provider,
+                base_url=agent.base_url,
+                api_key=getattr(agent, "api_key", None),
+            )
+        except Exception:
+            logger.debug("kanban lifecycle start snapshot unavailable", exc_info=True)
     # Whether close() must also close that handle. Default False: a
     # caller-supplied session_db is almost always the SHARED launch handle,
     # which outlives every agent and must never be closed here. Callers that

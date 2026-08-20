@@ -20814,10 +20814,54 @@ def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
     def _block(reason: str) -> None:
         c = _kb.connect()
         try:
+            # Goal-loop safe stops bypass the structured kanban tool surface,
+            # so attach the same machine-owned runtime handoff here.  This is
+            # deliberately built before block_task: block_task copies the
+            # metadata onto both the ended run and its terminal event.
+            metadata = None
+            try:
+                from agent.usage_reporting import (
+                    build_lifecycle_usage_handoff,
+                    lifecycle_end_quota,
+                )
+                runtime_agent = getattr(cli, "agent", None)
+                session_db = getattr(runtime_agent, "_session_db", None)
+                session_id = getattr(runtime_agent, "session_id", None) or getattr(cli, "session_id", None)
+                if session_db is not None and session_id:
+                    provider = getattr(runtime_agent, "provider", None)
+                    run_started_at = getattr(runtime_agent, "_kanban_run_started_at", None)
+                    if run_started_at is None and worker_run_id is not None:
+                        row = c.execute(
+                            "SELECT started_at FROM task_runs WHERE id=? AND task_id=?",
+                            (worker_run_id, task_id),
+                        ).fetchone()
+                        run_started_at = row[0] if row else None
+                    start_quota, end_quota = lifecycle_end_quota(
+                        task_id=task_id,
+                        session_id=session_id,
+                        run_id=worker_run_id or "unknown",
+                        provider=provider,
+                        base_url=getattr(runtime_agent, "base_url", None),
+                        api_key=getattr(runtime_agent, "api_key", None),
+                    ) if worker_run_id is not None else (None, None)
+                    metadata = {
+                        "usage_metrics": build_lifecycle_usage_handoff(
+                            session_db=session_db,
+                            worker_session_id=session_id,
+                            task=task_id,
+                            run_started_at=run_started_at,
+                            ended_at=__import__("time").time(),
+                            start_quota=start_quota,
+                            end_quota=end_quota,
+                        )
+                    }
+            except Exception:
+                logger.debug("goal-loop usage metrics unavailable", exc_info=True)
             _kb.block_task(
                 c,
                 task_id,
                 reason=reason,
+                metadata=metadata,
                 expected_run_id=worker_run_id,
             )
         finally:

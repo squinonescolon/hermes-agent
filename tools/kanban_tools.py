@@ -189,17 +189,36 @@ def _attach_usage_metrics(task_id: str, metadata: Optional[dict], *, ended_at: A
     if not session_id:
         return metadata
     try:
-        from agent.usage_reporting import build_lifecycle_usage_handoff
-        session_db = kw.get("session_db") or getattr(kw.get("agent"), "_session_db", None)
+        from agent.usage_reporting import build_lifecycle_usage_handoff, lifecycle_end_quota
+        runtime_agent = kw.get("runtime_agent") or kw.get("agent")
+        session_db = kw.get("session_db") or getattr(runtime_agent, "_session_db", None)
         if session_db is None:
             return metadata
+        run_id = _worker_run_id(task_id)
+        conn = kw.get("conn")
+        run_started_at = kw.get("run_started_at")
+        if run_started_at is None and conn is not None and run_id is not None:
+            try:
+                row = conn.execute("SELECT started_at FROM task_runs WHERE id=? AND task_id=?", (run_id, task_id)).fetchone()
+                run_started_at = row[0] if row else None
+            except Exception:
+                run_started_at = None
+        provider = getattr(runtime_agent, "provider", None) or os.environ.get("HERMES_PROVIDER")
+        base_url = getattr(runtime_agent, "base_url", None)
+        api_key = getattr(runtime_agent, "api_key", None)
+        start_quota, end_quota = lifecycle_end_quota(
+            task_id=task_id, session_id=session_id, run_id=run_id or "unknown",
+            provider=provider, base_url=base_url, api_key=api_key,
+        ) if run_id is not None else (None, None)
         stamped = dict(metadata or {})
         stamped["usage_metrics"] = build_lifecycle_usage_handoff(
             session_db=session_db,
             worker_session_id=session_id,
             task=task_id,
-            run_started_at=kw.get("run_started_at"),
+            run_started_at=run_started_at,
             ended_at=ended_at,
+            start_quota=start_quota,
+            end_quota=end_quota,
         )
         return stamped
     except Exception:
@@ -793,7 +812,7 @@ def _handle_complete(args: dict, **kw) -> str:
                 )
 
             metadata = _attach_usage_metrics(
-                tid, metadata, ended_at=__import__("time").time(), **kw
+                tid, metadata, ended_at=__import__("time").time(), conn=conn, **kw
             )
             try:
                 ok = kb.complete_task(
@@ -896,7 +915,7 @@ def _handle_block(args: dict, **kw) -> str:
             )
         try:
             metadata = _attach_usage_metrics(
-                tid, None, ended_at=__import__("time").time(), **kw
+                tid, None, ended_at=__import__("time").time(), conn=conn, **kw
             )
             ok = kb.block_task(
                 conn, tid,

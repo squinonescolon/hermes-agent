@@ -202,10 +202,12 @@ def session_model_routes(session_db: Any, worker_session_id: str, *, task: str |
             "cache_write_tokens", "reasoning_tokens",
         )}
         values["total_tokens"] = sum(values[name] for name in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens"))
+        # The endpoint is an input to the provider client, never a published
+        # lifecycle field.  Besides being unnecessary, URLs may contain
+        # embedded credentials.
         result.append({
             "model": str(get("model") or "unknown"),
             "provider": str(get("billing_provider") or "unknown"),
-            "base_url": str(get("billing_base_url") or ""),
             "api_calls": values.pop("api_call_count"),
             **{k.removesuffix("_tokens"): v for k, v in values.items()},
         })
@@ -244,6 +246,12 @@ def build_lifecycle_usage_handoff(*, session_db: Any, profile_home: Any = None,
                                   end_quota: Mapping[str, Any] | None = None,
                                   snapshot: AccountUsageSnapshot | None = None) -> dict[str, Any]:
     """Build the machine-owned payload attached to every terminal handoff."""
+    try:
+        # Token accounting is intentionally asynchronous.  This is the
+        # lifecycle read barrier; without it terminal handoffs under-count.
+        session_db.flush_token_counts()
+    except (AttributeError, TypeError):
+        pass
     persisted = list(routes) if routes is not None else session_model_routes(session_db, worker_session_id, task=task)
     totals = aggregate_session_routes(persisted)
     session = {
@@ -260,6 +268,11 @@ def build_lifecycle_usage_handoff(*, session_db: Any, profile_home: Any = None,
             session["elapsed_seconds"] = max(0, int(float(ended_at) - float(run_started_at)))
     except (TypeError, ValueError):
         pass
+    if snapshot is None and end_quota and end_quota.get("reason"):
+        snapshot = AccountUsageSnapshot(
+            provider="unknown", source="lifecycle", fetched_at=datetime.now(timezone.utc),
+            unavailable_reason=str(end_quota["reason"])[:200],
+        )
     return build_usage_report(
         snapshot=snapshot,
         session=session,
@@ -365,6 +378,9 @@ class LifecycleQuotaStore:
             fetched_at REAL, provider TEXT, base_url TEXT, fingerprint TEXT,
             PRIMARY KEY(task_id, session_id, run_id, phase)
         )""")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(kanban_usage_quota)")}
+        if "unavailable_reason" not in columns:
+            conn.execute("ALTER TABLE kanban_usage_quota ADD COLUMN unavailable_reason TEXT")
         return conn
 
     def record(self, *, task_id: str, session_id: str, run_id: str | int,
@@ -376,12 +392,83 @@ class LifecycleQuotaStore:
         try:
             conn.execute("""INSERT OR REPLACE INTO kanban_usage_quota
                 (task_id, session_id, run_id, phase, used_percent, reset_at,
-                 fetched_at, provider, base_url, fingerprint)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
+                 fetched_at, provider, base_url, fingerprint, unavailable_reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
                     str(task_id), str(session_id), str(run_id), phase,
                     _bounded_percent(quota.get("used_percent")), quota.get("reset_at"),
-                    quota.get("fetched_at"), provider, base_url, quota.get("fingerprint"),
+                    quota.get("fetched_at"), provider, None, quota.get("fingerprint"),
+                    quota.get("reason"),
                 ))
             conn.commit()
         finally:
             conn.close()
+
+    def get(self, *, task_id: str, session_id: str, run_id: str | int,
+            phase: str | None = None) -> dict[str, Any] | dict[str, dict[str, Any]]:
+        """Read lifecycle observations; tolerate pre-feature databases."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT phase, used_percent, reset_at, fetched_at, provider, fingerprint, unavailable_reason "
+                "FROM kanban_usage_quota WHERE task_id=? AND session_id=? AND run_id=?",
+                (str(task_id), str(session_id), str(run_id)),
+            ).fetchall()
+        finally:
+            conn.close()
+        values = {
+            str(row[0]): {"used_percent": row[1], "reset_at": row[2],
+                         "fetched_at": row[3], "provider": row[4], "fingerprint": row[5], "reason": row[6]}
+            for row in rows
+        }
+        return values.get(phase, {}) if phase else values
+
+
+def _weekly_mapping(snapshot: AccountUsageSnapshot | None) -> dict[str, Any] | None:
+    weekly = weekly_window(snapshot)
+    if not weekly:
+        return None
+    return {**weekly, "fetched_at": snapshot.fetched_at.timestamp() if snapshot else None}
+
+
+def capture_lifecycle_start(*, task_id: str, session_id: str, run_id: str | int,
+                            provider: str | None, base_url: str | None = None,
+                            api_key: str | None = None, profile_home: Any = None) -> None:
+    """Capture one provider snapshot at worker bootstrap, never poll it."""
+    if not session_id or str(provider or "").lower() not in SUPPORTED_QUOTA_PROVIDERS:
+        return
+    store = LifecycleQuotaStore(profile_home or _default_profile_home())
+    if store.get(task_id=task_id, session_id=session_id, run_id=run_id, phase="start"):
+        return
+    try:
+        snapshot, reason = capture_quota_snapshot(provider, base_url=base_url, api_key=api_key)
+        value = _weekly_mapping(snapshot) or {"fetched_at": time.time(), "reason": reason or "quota unavailable"}
+        store.record(task_id=task_id, session_id=session_id, run_id=run_id,
+                     phase="start", quota=value, provider=provider)
+    except Exception:
+        # Start quota is advisory; worker execution must never fail because a
+        # provider endpoint is unavailable.
+        return
+
+
+def _default_profile_home() -> Any:
+    from pathlib import Path
+    return Path(__import__("os").environ.get("HERMES_HOME") or "~/.hermes").expanduser()
+
+
+def lifecycle_end_quota(*, task_id: str, session_id: str, run_id: str | int,
+                        provider: str | None, base_url: str | None = None,
+                        api_key: str | None = None, profile_home: Any = None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Fetch the end snapshot exactly once and return comparable start/end."""
+    store = LifecycleQuotaStore(profile_home or _default_profile_home())
+    start = store.get(task_id=task_id, session_id=session_id, run_id=run_id, phase="start") or None
+    end = store.get(task_id=task_id, session_id=session_id, run_id=run_id, phase="end") or None
+    if end is None:
+        normalized = str(provider or "").lower()
+        try:
+            snapshot, reason = capture_quota_snapshot(provider, base_url=base_url, api_key=api_key)
+            end = _weekly_mapping(snapshot) or {"fetched_at": time.time(), "reason": reason or "quota unavailable"}
+        except Exception as exc:
+            end = {"fetched_at": time.time(), "reason": f"quota unavailable: {type(exc).__name__}"}
+        store.record(task_id=task_id, session_id=session_id, run_id=run_id,
+                     phase="end", quota=end, provider=normalized)
+    return start, end

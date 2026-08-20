@@ -3319,6 +3319,9 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                 tool_request_middleware_trace=list(_tool_middleware_trace),
+                runtime_agent=agent,
+                session_db=getattr(agent, "_session_db", None),
+                run_started_at=getattr(agent, "_kanban_run_started_at", None),
             )
             if skip_tool_execution_middleware:
                 dispatch_kwargs["skip_tool_execution_middleware"] = True

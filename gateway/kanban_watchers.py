@@ -588,9 +588,7 @@ class GatewayKanbanWatchersMixin:
                                 f"✔ {board_tag}{tag}Kanban {sub['task_id']} done"
                                 f" — {title}{handoff}"
                             )
-                            usage_block = render_kanban_usage_metrics(ev.payload)
-                            if usage_block:
-                                msg += "\n" + usage_block
+
                         elif kind == "blocked":
                             reason = ""
                             if ev.payload and ev.payload.get("reason"):
@@ -660,6 +658,13 @@ class GatewayKanbanWatchersMixin:
                             # internal transition. They are also excluded from
                             # _WAKE_KINDS below, so they never wake the creator.
                             continue
+                        # Every terminal transition gets the same bounded,
+                        # machine-owned block.  Keep it separate from summary
+                        # truncation and do not make blocked/crash paths lose
+                        # the runtime accounting.
+                        usage_block = render_kanban_usage_metrics(ev.payload)
+                        if usage_block:
+                            msg += "\n" + usage_block
                         delivery_metadata = sub.get("delivery_metadata")
                         metadata: dict[str, Any] = (
                             dict(delivery_metadata)
@@ -851,10 +856,13 @@ class GatewayKanbanWatchersMixin:
                                     "gateway.kanban.wake.handoff",
                                     summary=wake_handoff,
                                 )
+                            _usage_blocks = []
                             for _ev in d["events"]:
                                 _usage_block = render_kanban_usage_metrics(_ev.payload)
-                                if _usage_block:
-                                    _synth += "\n" + _usage_block
+                                if _usage_block and _usage_block not in _usage_blocks:
+                                    _usage_blocks.append(_usage_block)
+                            if _usage_blocks:
+                                _synth += "\n" + ("\n".join(_usage_blocks))[:900]
                             _synth += "\n\n" + t(
                                 "gateway.kanban.wake.guidance"
                             )
