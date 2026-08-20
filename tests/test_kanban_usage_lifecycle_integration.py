@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 from datetime import datetime, timezone
 
 from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
@@ -113,8 +114,59 @@ def test_lifecycle_quota_store_is_profile_local_and_additive(tmp_path):
     assert b"secret.invalid" not in raw
 
 
+def test_lifecycle_store_round_trip_produces_observed_delta(tmp_path):
+    store = LifecycleQuotaStore(tmp_path)
+    fetched = time.time() - 2
+    common = {
+        "reset_at": "2026-08-27T00:00:00Z",
+        "fingerprint": "opaque-identity",
+        "duration_seconds": 604800,
+    }
+    store.record(task_id="t1", session_id="s1", run_id=9, phase="start",
+                 quota={**common, "used_percent": 20, "fetched_at": fetched}, provider="openai-codex")
+    store.record(task_id="t1", session_id="s1", run_id=9, phase="end",
+                 quota={**common, "used_percent": 30, "fetched_at": fetched + 1}, provider="openai-codex")
+    start = store.get(task_id="t1", session_id="s1", run_id=9, phase="start")
+    end = store.get(task_id="t1", session_id="s1", run_id=9, phase="end")
+    assert start["duration_seconds"] == end["duration_seconds"] == 604800
+
+    db = QueuedSessionDB()
+    report = build_lifecycle_usage_handoff(
+        session_db=db, worker_session_id="s1", task="t1",
+        start_quota=start, end_quota=end,
+    )
+    assert report["observed_weekly_delta"] == {
+        "percentage_points": 10.0,
+        "label": "Observed weekly account-window change while this session ran",
+        "attributable": False,
+        "note": "Approximate/non-attributable: parallel Hermes sessions or external Codex usage may contribute.",
+    }
+    db.close()
+
+
+def test_lifecycle_store_migrates_legacy_schema_without_credentials(tmp_path):
+    conn = sqlite3.connect(tmp_path / "state.db")
+    conn.execute("""CREATE TABLE kanban_usage_quota (
+        task_id TEXT NOT NULL, session_id TEXT NOT NULL, run_id TEXT NOT NULL,
+        phase TEXT NOT NULL, used_percent REAL, reset_at TEXT, fetched_at REAL,
+        provider TEXT, base_url TEXT, fingerprint TEXT,
+        PRIMARY KEY(task_id, session_id, run_id, phase)
+    )""")
+    conn.commit()
+    conn.close()
+
+    store = LifecycleQuotaStore(tmp_path)
+    store.record(task_id="t1", session_id="s1", run_id=1, phase="end",
+                 quota={"used_percent": 1, "duration_seconds": 604800}, provider="openrouter")
+    conn = sqlite3.connect(tmp_path / "state.db")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(kanban_usage_quota)")}
+    conn.close()
+    assert "duration_seconds" in columns
+    assert store.get(task_id="t1", session_id="s1", run_id=1, phase="end")["duration_seconds"] == 604800
+
+
 def test_delta_requires_same_identity_reset_and_fresh_snapshots():
-    base = {"used_percent": 20, "reset_at": "same", "fingerprint": "opaque"}
+    base = {"used_percent": 20, "reset_at": "same", "fingerprint": "opaque", "provider": "openai-codex", "duration_seconds": 604800}
     delta = observed_weekly_delta(
         {**base, "fetched_at": 100},
         {**base, "used_percent": 30, "fetched_at": 101},
@@ -162,7 +214,7 @@ def test_terminal_route_resolution_uses_legacy_provider_for_supported_quota(monk
 
     snapshot = AccountUsageSnapshot(
         provider="openai-codex", source="test", fetched_at=datetime.now(timezone.utc),
-        windows=(AccountUsageWindow(label="Weekly account window", used_percent=12.5),),
+        windows=(AccountUsageWindow(label="Weekly account window", used_percent=12.5, duration_seconds=604800),),
     )
     monkeypatch.setattr("agent.account_usage.fetch_account_usage", lambda *args, **kwargs: snapshot)
     _start, end = lifecycle_end_quota(
@@ -195,7 +247,7 @@ def test_terminal_attachment_resolves_legacy_provider_before_quota_fetch(monkeyp
     db._conn.commit()
     snapshot = AccountUsageSnapshot(
         provider="openai-codex", source="test", fetched_at=datetime.now(timezone.utc),
-        windows=(AccountUsageWindow(label="Weekly account window", used_percent=12.5),),
+        windows=(AccountUsageWindow(label="Weekly account window", used_percent=12.5, duration_seconds=604800),),
     )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_runtime")
@@ -256,7 +308,7 @@ def test_stale_unknown_quota_reason_is_replaced_for_supported_provider(monkeypat
     )
     snapshot = AccountUsageSnapshot(
         provider="openai-codex", source="test", fetched_at=datetime.now(timezone.utc),
-        windows=(AccountUsageWindow(label="Weekly account window", used_percent=20),),
+        windows=(AccountUsageWindow(label="Weekly account window", used_percent=20, duration_seconds=604800),),
     )
     monkeypatch.setattr("agent.account_usage.fetch_account_usage", lambda *args, **kwargs: snapshot)
     _start, end = lifecycle_end_quota(

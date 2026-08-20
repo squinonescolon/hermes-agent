@@ -5422,6 +5422,8 @@ def cmd_usage(args):
         quota["fingerprint"] = (snapshot.identity_fingerprint if snapshot else None) or opaque_fingerprint(
             provider, base_url, snapshot.source if snapshot else None
         )
+        quota["provider"] = provider
+        quota["duration_seconds"] = 604800
     store = QuotaSnapshotStore(get_hermes_home() / "usage-quota-snapshots.json")
     prior = store.get(session_data["id"]) if session_data else {}
     # A read-only report is not a lifecycle boundary. Never manufacture a

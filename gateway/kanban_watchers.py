@@ -52,7 +52,14 @@ def render_kanban_usage_metrics(payload: Any, *, max_chars: int = 900) -> str:
             lines.append(f"{window['label']}: {used:g}% used / {remaining:g}% remaining" if isinstance(used, (int, float)) and isinstance(remaining, (int, float)) else f"{window['label']}: unavailable")
     delta = metrics.get("observed_weekly_delta")
     if isinstance(delta, dict):
-        lines.append(f"Observed weekly change: +{float(delta.get('percentage_points', 0)):g} percentage points (not attributable)")
+        lines.append(
+            "Observed weekly account-window change while this session ran: "
+            f"+{float(delta.get('percentage_points', 0)):g} percentage points"
+        )
+        lines.append(
+            "Approximate/non-attributable: parallel Hermes sessions or external "
+            "Codex usage may contribute."
+        )
     if metrics.get("availability") != "available" and metrics.get("unavailable_reason"):
         lines.append(f"Quota: {str(metrics['unavailable_reason'])[:180]}")
     return "\n".join(lines)[:max_chars]

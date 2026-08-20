@@ -13,8 +13,8 @@ from agent.usage_reporting import (
 )
 
 
-def quota(used: Any, *, fetched: Any = 1000, reset: Any = "reset", fingerprint: Any = "opaque"):
-    return {"used_percent": used, "fetched_at": fetched, "reset_at": reset, "fingerprint": fingerprint}
+def quota(used: Any, *, fetched: Any = 1000, reset: Any = "reset", fingerprint: Any = "opaque", provider: str = "openai-codex", duration: Any = 604800):
+    return {"used_percent": used, "fetched_at": fetched, "reset_at": reset, "fingerprint": fingerprint, "provider": provider, "duration_seconds": duration}
 
 
 def test_report_keeps_session_tokens_separate_from_provider_quota():
@@ -64,7 +64,7 @@ def test_active_agent_counters_are_projected_without_network_data():
 
 
 def test_delta_suppresses_unsafe_comparisons():
-    assert observed_weekly_delta(quota(10, fetched=1050), quota(20, fetched=1050), now=1100) == {"percentage_points": 10.0, "label": "Observed weekly account-window change while this session ran", "attributable": False, "note": "Not exclusively attributable to this Hermes session."}
+    assert observed_weekly_delta(quota(10, fetched=1050), quota(20, fetched=1060), now=1100) == {"percentage_points": 10.0, "label": "Observed weekly account-window change while this session ran", "attributable": False, "note": "Approximate/non-attributable: parallel Hermes sessions or external Codex usage may contribute."}
     assert observed_weekly_delta(quota(10), quota(20, fingerprint="changed"), now=1100) is None
     assert observed_weekly_delta(quota(20), quota(10), now=1100) is None
     assert observed_weekly_delta(quota(10), quota(20, reset="new"), now=1100) is None
@@ -72,6 +72,14 @@ def test_delta_suppresses_unsafe_comparisons():
     assert observed_weekly_delta(quota("bad"), quota(20), now=1100) is None
     assert observed_weekly_delta(quota(10, reset=[]), quota(20, reset=[]), now=1100) is None
     assert observed_weekly_delta(quota(10, fingerprint=None), quota(20, fingerprint=None), now=1100) is None
+    assert observed_weekly_delta(quota(10, fetched=1050), quota(20, fetched=1060, provider="anthropic"), now=1100) is None
+    assert observed_weekly_delta(quota(10, fetched=1050), quota(20, fetched=1060, duration=18000), now=1100) is None
+    assert observed_weekly_delta(quota(10, fetched=1060), quota(20, fetched=1050), now=1100) is None
+    assert observed_weekly_delta(quota(10, reset=None), quota(20, reset=None), now=1100) is None
+
+
+def test_delta_requires_explicit_weekly_duration():
+    assert observed_weekly_delta(quota(10, duration=None), quota(20, duration=None), now=1100) is None
 
 
 def test_snapshot_store_does_not_turn_malformed_state_into_a_delta(tmp_path):

@@ -114,6 +114,22 @@ def observed_weekly_delta(
     if not _valid_reset(start.get("reset_at")) or not _valid_reset(end.get("reset_at")):
         return None
     now = time.time() if now is None else now
+    # Lifecycle snapshots are deliberately stricter than the interactive
+    # usage view: only the explicitly identified seven-day provider window is
+    # comparable.  Older ad-hoc snapshots without this marker remain
+    # readable, but cannot be presented as lifecycle attribution.
+    if start.get("duration_seconds") != 604800 or end.get("duration_seconds") != 604800:
+        return None
+    start_provider = str(start.get("provider") or "").strip().lower()
+    end_provider = str(end.get("provider") or "").strip().lower()
+    if not start_provider or start_provider != end_provider:
+        return None
+    start_fetched = start.get("fetched_at")
+    end_fetched = end.get("fetched_at")
+    if not isinstance(start_fetched, (int, float)) or not isinstance(end_fetched, (int, float)):
+        return None
+    if not math.isfinite(float(start_fetched)) or not math.isfinite(float(end_fetched)) or end_fetched <= start_fetched:
+        return None
     for snapshot in (start, end):
         used = _bounded_percent(snapshot.get("used_percent"))
         fetched = snapshot.get("fetched_at")
@@ -129,9 +145,11 @@ def observed_weekly_delta(
         return None
     start_reset = start.get("reset_at")
     end_reset = end.get("reset_at")
-    if (start_reset is None) != (end_reset is None):
+    # A missing reset boundary is not an identified account window, even when
+    # both responses happen to omit it.
+    if not start_reset or not end_reset:
         return None
-    if start_reset and end_reset and start_reset != end_reset:
+    if start_reset != end_reset:
         return None
     delta = float(end["used_percent"]) - float(start["used_percent"])
     if delta < 0:
@@ -140,7 +158,7 @@ def observed_weekly_delta(
         "percentage_points": round(delta, 4),
         "label": "Observed weekly account-window change while this session ran",
         "attributable": False,
-        "note": "Not exclusively attributable to this Hermes session.",
+        "note": "Approximate/non-attributable: parallel Hermes sessions or external Codex usage may contribute.",
     }
 
 
@@ -460,11 +478,15 @@ class LifecycleQuotaStore:
             task_id TEXT NOT NULL, session_id TEXT NOT NULL, run_id TEXT NOT NULL,
             phase TEXT NOT NULL, used_percent REAL, reset_at TEXT,
             fetched_at REAL, provider TEXT, base_url TEXT, fingerprint TEXT,
+            duration_seconds INTEGER,
             PRIMARY KEY(task_id, session_id, run_id, phase)
         )""")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(kanban_usage_quota)")}
         if "unavailable_reason" not in columns:
             conn.execute("ALTER TABLE kanban_usage_quota ADD COLUMN unavailable_reason TEXT")
+        if "duration_seconds" not in columns:
+            conn.execute("ALTER TABLE kanban_usage_quota ADD COLUMN duration_seconds INTEGER")
+        conn.commit()
         return conn
 
     def record(self, *, task_id: str, session_id: str, run_id: str | int,
@@ -476,12 +498,13 @@ class LifecycleQuotaStore:
         try:
             conn.execute("""INSERT OR REPLACE INTO kanban_usage_quota
                 (task_id, session_id, run_id, phase, used_percent, reset_at,
-                 fetched_at, provider, base_url, fingerprint, unavailable_reason)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
+                 fetched_at, provider, base_url, fingerprint, unavailable_reason,
+                 duration_seconds)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
                     str(task_id), str(session_id), str(run_id), phase,
                     _bounded_percent(quota.get("used_percent")), quota.get("reset_at"),
                     quota.get("fetched_at"), provider, None, quota.get("fingerprint"),
-                    quota.get("reason"),
+                    quota.get("reason"), quota.get("duration_seconds"),
                 ))
             conn.commit()
         finally:
@@ -493,7 +516,7 @@ class LifecycleQuotaStore:
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT phase, used_percent, reset_at, fetched_at, provider, fingerprint, unavailable_reason "
+                "SELECT phase, used_percent, reset_at, fetched_at, provider, fingerprint, unavailable_reason, duration_seconds "
                 "FROM kanban_usage_quota WHERE task_id=? AND session_id=? AND run_id=?",
                 (str(task_id), str(session_id), str(run_id)),
             ).fetchall()
@@ -501,17 +524,33 @@ class LifecycleQuotaStore:
             conn.close()
         values = {
             str(row[0]): {"used_percent": row[1], "reset_at": row[2],
-                         "fetched_at": row[3], "provider": row[4], "fingerprint": row[5], "reason": row[6]}
+                         "fetched_at": row[3], "provider": row[4], "fingerprint": row[5],
+                         "reason": row[6], "duration_seconds": row[7]}
             for row in rows
         }
         return values.get(phase, {}) if phase else values
 
 
 def _weekly_mapping(snapshot: AccountUsageSnapshot | None) -> dict[str, Any] | None:
-    weekly = weekly_window(snapshot)
-    if not weekly:
+    if not snapshot:
         return None
-    return {**weekly, "fetched_at": snapshot.fetched_at.timestamp() if snapshot else None}
+    # Bind the lifecycle record to the exact selected provider window.  A
+    # different weekly window elsewhere in the response must not make an
+    # unknown-duration selected window appear weekly.
+    selected = next((window for window in snapshot.windows if window.duration_seconds == 604800), None)
+    if selected is None:
+        return None
+    # Keep the lifecycle record self-describing.  In particular, do not allow
+    # a future provider response with an unknown duration to become a weekly
+    # delta merely because its label happens to contain "week".
+    return {
+        "used_percent": _bounded_percent(selected.used_percent),
+        "reset_at": _iso(selected.reset_at),
+        "fingerprint": snapshot.identity_fingerprint,
+        "fetched_at": snapshot.fetched_at.timestamp() if snapshot else None,
+        "provider": snapshot.provider if snapshot else None,
+        "duration_seconds": 604800,
+    }
 
 
 def capture_lifecycle_start(*, task_id: str, session_id: str, run_id: str | int,
