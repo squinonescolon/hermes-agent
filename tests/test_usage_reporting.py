@@ -9,6 +9,7 @@ from agent.usage_reporting import (
     opaque_fingerprint,
     render_usage_report,
     session_counters_from_agent,
+    weekly_window,
 )
 
 
@@ -31,6 +32,23 @@ def test_report_keeps_session_tokens_separate_from_provider_quota():
     assert report["windows"][1]["used_percent"] == 40
     assert "Session tokens: 1,234" in render_usage_report(report)
     assert "5h account window: 25% used / 75% remaining" in render_usage_report(report)
+
+
+def test_weekly_selection_uses_explicit_duration_for_primary_window():
+    snapshot = AccountUsageSnapshot(
+        provider="openai-codex",
+        source="fixture",
+        fetched_at=datetime.now(timezone.utc),
+        windows=(AccountUsageWindow("Primary account window (duration unknown)", 66, duration_seconds=604800),),
+    )
+    report = build_usage_report(snapshot=snapshot)
+    assert report["windows"][0]["label"] == "Primary account window (duration unknown)"
+    assert report["windows"][0]["duration_seconds"] == 604800
+    assert weekly_window(snapshot) == {
+        "used_percent": 66.0,
+        "reset_at": None,
+        "fingerprint": None,
+    }
 
 
 def test_active_agent_counters_are_projected_without_network_data():

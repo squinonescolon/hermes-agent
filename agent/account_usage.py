@@ -5,7 +5,7 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 import httpx
 
@@ -37,6 +37,9 @@ class AccountUsageWindow:
     used_percent: Optional[float] = None
     reset_at: Optional[datetime] = None
     detail: Optional[str] = None
+    # Provider-declared quota duration, in seconds.  Optional so existing
+    # callers and non-duration providers remain backward compatible.
+    duration_seconds: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +103,31 @@ def _format_reset(dt: Optional[datetime]) -> str:
     else:
         rel = f"in {minutes}m"
     return f"{rel} ({local_dt.strftime('%Y-%m-%d %H:%M %Z')})"
+
+
+def _codex_window_duration_seconds(window: Mapping[str, Any]) -> Optional[int]:
+    """Read Codex's explicit duration metadata, accepting seconds or minutes."""
+    for key, multiplier in (("limit_window_seconds", 1), ("limit_window_minutes", 60)):
+        value = window.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if not math.isfinite(float(value)) or float(value) <= 0:
+            continue
+        return int(float(value) * multiplier)
+    return None
+
+
+def _classify_codex_window(slot: str, duration_seconds: Optional[int], reset_at: Optional[datetime]) -> str:
+    """Name only durations Codex explicitly identifies; never infer weekly quota."""
+    if duration_seconds == 18000:
+        return "5h account window"
+    if duration_seconds == 604800:
+        return "Weekly account window"
+    if slot == "primary_window" and duration_seconds is None and reset_at is not None:
+        # A long reset is useful as a guard against the old false 5h label, not
+        # evidence that this is a weekly window.
+        return "Primary account window (duration unknown)"
+    return f"{'Primary' if slot == 'primary_window' else 'Secondary'} account window (duration unknown)"
 
 
 def render_account_usage_lines(snapshot: Optional[AccountUsageSnapshot], *, markdown: bool = False) -> list[str]:
@@ -535,7 +563,7 @@ def _fetch_codex_account_usage(
     payload = response.json() or {}
     rate_limit = payload.get("rate_limit") or {}
     windows: list[AccountUsageWindow] = []
-    for key, label in (("primary_window", "5h account window"), ("secondary_window", "Weekly account window")):
+    for key in ("primary_window", "secondary_window"):
         window = rate_limit.get(key) or {}
         used = window.get("used_percent")
         if used is None:
@@ -544,11 +572,14 @@ def _fetch_codex_account_usage(
         # quota. Keep them unavailable rather than displaying fabricated math.
         if isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(float(used)):
             continue
+        reset_at = _parse_dt(window.get("reset_at"))
+        duration_seconds = _codex_window_duration_seconds(window)
         windows.append(
             AccountUsageWindow(
-                label=label,
+                label=_classify_codex_window(key, duration_seconds, reset_at),
                 used_percent=max(0.0, min(100.0, float(used))),
-                reset_at=_parse_dt(window.get("reset_at")),
+                reset_at=reset_at,
+                duration_seconds=duration_seconds,
             )
         )
     details: list[str] = []

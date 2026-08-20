@@ -2,13 +2,20 @@
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 
+from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
 from agent.usage_reporting import (
     LifecycleQuotaStore,
     build_lifecycle_usage_handoff,
+    capture_quota_snapshot,
+    lifecycle_end_quota,
     observed_weekly_delta,
+    resolve_lifecycle_route,
+    session_model_routes,
 )
 from gateway.kanban_watchers import render_kanban_usage_metrics
+from tools.kanban_tools import _attach_usage_metrics
 
 
 class QueuedSessionDB:
@@ -54,6 +61,37 @@ def test_handoff_flushes_queued_tokens_and_omits_endpoint_credentials():
     assert report["session"]["elapsed_seconds"] == 45
     assert "base_url" not in encoded
     assert "secret" not in encoded
+    db.close()
+
+
+def test_handoff_reads_legacy_empty_task_dimension_and_provider_without_quota():
+    db = QueuedSessionDB()
+    db._conn.execute(
+        "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("worker", "gpt-5.6", "openai-codex", "", 3, 21, 8, 5, 0, 2, ""),
+    )
+    db._conn.commit()
+    routes = session_model_routes(db, "worker", task="t_runtime")
+    assert routes == [{
+        "model": "gpt-5.6",
+        "provider": "openai-codex",
+        "api_calls": 3,
+        "input": 21,
+        "output": 8,
+        "cache_read": 5,
+        "cache_write": 0,
+        "reasoning": 2,
+        "total": 36,
+    }]
+    report = build_lifecycle_usage_handoff(
+        session_db=db,
+        worker_session_id="worker",
+        task="t_runtime",
+        end_quota={"reason": "quota unavailable"},
+    )
+    assert report["provider"] == "openai-codex"
+    assert report["session"]["total"] == 36
+    assert report["session"]["api_calls"] == 3
     db.close()
 
 
@@ -110,3 +148,120 @@ def test_notification_renderer_is_bounded_and_privacy_safe():
     assert len(rendered) <= 80
     assert "secret" not in rendered
     assert "Usage metrics (runtime)" in rendered
+
+
+def test_terminal_route_resolution_uses_legacy_provider_for_supported_quota(monkeypatch, tmp_path):
+    db = QueuedSessionDB()
+    db._conn.execute(
+        "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("worker", "gpt-5.6-luna", "openai-codex", "", 11, 31805, 2071, 203776, 0, 339, ""),
+    )
+    db._conn.commit()
+    route = resolve_lifecycle_route(db, "worker", task="t_runtime", provider=None)
+    assert route == {"provider": "openai-codex", "model": "gpt-5.6-luna"}
+
+    snapshot = AccountUsageSnapshot(
+        provider="openai-codex", source="test", fetched_at=datetime.now(timezone.utc),
+        windows=(AccountUsageWindow(label="Weekly account window", used_percent=12.5),),
+    )
+    monkeypatch.setattr("agent.account_usage.fetch_account_usage", lambda *args, **kwargs: snapshot)
+    _start, end = lifecycle_end_quota(
+        task_id="t_runtime", session_id="worker", run_id=1,
+        provider=route["provider"], profile_home=tmp_path,
+    )
+    assert end is not None
+    report = build_lifecycle_usage_handoff(
+        session_db=db, worker_session_id="worker", task="t_runtime", end_quota=end,
+    )
+    assert report["provider"] == "openai-codex"
+    assert report["windows"][0]["remaining_percent"] == 87.5
+    assert report["session"]["total"] == 237991
+    db.close()
+
+
+def test_supported_route_reports_auth_or_fetch_failure_not_unknown(monkeypatch):
+    monkeypatch.setattr("agent.account_usage.fetch_account_usage", lambda *args, **kwargs: None)
+    snapshot, reason = capture_quota_snapshot("openai-codex")
+    assert snapshot is None
+    assert reason == "provider quota fetch failed or credentials unavailable"
+
+
+def test_terminal_attachment_resolves_legacy_provider_before_quota_fetch(monkeypatch, tmp_path):
+    db = QueuedSessionDB()
+    db._conn.execute(
+        "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("worker", "gpt-5.6-luna", "openai-codex", "", 11, 31805, 2071, 203776, 0, 339, ""),
+    )
+    db._conn.commit()
+    snapshot = AccountUsageSnapshot(
+        provider="openai-codex", source="test", fetched_at=datetime.now(timezone.utc),
+        windows=(AccountUsageWindow(label="Weekly account window", used_percent=12.5),),
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_runtime")
+    monkeypatch.setenv("HERMES_SESSION_ID", "worker")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "1")
+    monkeypatch.delenv("HERMES_PROVIDER", raising=False)
+    monkeypatch.setattr("agent.account_usage.fetch_account_usage", lambda *args, **kwargs: snapshot)
+
+    class RuntimeAgent:
+        provider = None
+        model = "gpt-5.6-luna"
+
+    handoff = _attach_usage_metrics("t_runtime", None, session_db=db, runtime_agent=RuntimeAgent())
+    report = handoff["usage_metrics"]
+    assert report["provider"] == "openai-codex"
+    assert report["windows"][0]["label"] == "Weekly account window"
+    assert report["unavailable_reason"] is None
+    stored = LifecycleQuotaStore(tmp_path).get(
+        task_id="t_runtime", session_id="worker", run_id=1, phase="end"
+    )
+    assert stored["provider"] == "openai-codex"
+    assert stored["reason"] is None
+    db.close()
+
+
+def test_terminal_attachment_preserves_counters_on_supported_fetch_failure(monkeypatch, tmp_path):
+    db = QueuedSessionDB()
+    db._conn.execute(
+        "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("worker", "gpt-5.6-luna", "openai-codex", "", 2, 10, 7, 0, 0, 1, ""),
+    )
+    db._conn.commit()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_runtime")
+    monkeypatch.setenv("HERMES_SESSION_ID", "worker")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "1")
+    monkeypatch.delenv("HERMES_PROVIDER", raising=False)
+    monkeypatch.setattr("agent.account_usage.fetch_account_usage", lambda *args, **kwargs: None)
+
+    class RuntimeAgent:
+        provider = None
+        model = "gpt-5.6-luna"
+
+    report = _attach_usage_metrics(
+        "t_runtime", None, session_db=db, runtime_agent=RuntimeAgent()
+    )["usage_metrics"]
+    assert report["provider"] == "openai-codex"
+    assert report["session"]["total"] == 18
+    assert report["unavailable_reason"] == "provider quota fetch failed or credentials unavailable"
+    db.close()
+
+
+def test_stale_unknown_quota_reason_is_replaced_for_supported_provider(monkeypatch, tmp_path):
+    store = LifecycleQuotaStore(tmp_path)
+    store.record(
+        task_id="t1", session_id="s1", run_id=1, phase="end",
+        quota={"reason": "unsupported provider: unknown", "fetched_at": 1}, provider="unknown",
+    )
+    snapshot = AccountUsageSnapshot(
+        provider="openai-codex", source="test", fetched_at=datetime.now(timezone.utc),
+        windows=(AccountUsageWindow(label="Weekly account window", used_percent=20),),
+    )
+    monkeypatch.setattr("agent.account_usage.fetch_account_usage", lambda *args, **kwargs: snapshot)
+    _start, end = lifecycle_end_quota(
+        task_id="t1", session_id="s1", run_id=1, provider="openai-codex", profile_home=tmp_path,
+    )
+    assert end is not None
+    assert "reason" not in end
+    assert end["used_percent"] == 20

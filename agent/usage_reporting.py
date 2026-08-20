@@ -68,6 +68,7 @@ def normalize_windows(windows: Iterable[AccountUsageWindow]) -> list[dict[str, A
             "remaining_percent": (round(100.0 - used, 4) if used is not None else None),
             "reset_at": _iso(window.reset_at),
             "detail": window.detail,
+            "duration_seconds": window.duration_seconds,
             "availability": "available" if used is not None else "unavailable",
         })
     return result
@@ -77,6 +78,15 @@ def weekly_window(snapshot: AccountUsageSnapshot | None) -> dict[str, Any] | Non
     """Select the provider's weekly account window without token arithmetic."""
     if not snapshot:
         return None
+    for window in snapshot.windows:
+        if window.duration_seconds == 604800:
+            return {
+                "used_percent": _bounded_percent(window.used_percent),
+                "reset_at": _iso(window.reset_at),
+                "fingerprint": snapshot.identity_fingerprint,
+            }
+    # Preserve support for non-Codex providers and older persisted objects
+    # whose labels are the only available duration signal.
     for window in snapshot.windows:
         label = window.label.lower()
         if "weekly" in label or "week" in label or "seven_day" in label:
@@ -147,15 +157,26 @@ def build_usage_report(
     availability = "unavailable"
     if snapshot:
         availability = "unavailable" if snapshot.unavailable_reason else ("available" if snapshot.windows else "stale")
+    normalized_routes = [dict(route) for route in route_breakdown]
+    route_providers = {
+        str(route.get("provider") or "").strip()
+        for route in normalized_routes
+        if str(route.get("provider") or "").strip()
+    }
+    # Quota is optional and provider-authoritative, but its absence must not
+    # erase the exact provider observed on persisted model-usage rows.
+    report_provider = snapshot.provider if snapshot else None
+    if str(report_provider or "").strip().lower() in {"", "unknown"} and len(route_providers) == 1:
+        report_provider = next(iter(route_providers))
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "availability": availability,
-        "provider": snapshot.provider if snapshot else None,
+        "provider": report_provider,
         "fetched_at": _iso(snapshot.fetched_at) if snapshot else None,
         "plan": snapshot.plan if snapshot else None,
         "windows": normalize_windows(snapshot.windows if snapshot else ()),
         "session": dict(session) if session else None,
-        "route_breakdown": [dict(route) for route in route_breakdown],
+        "route_breakdown": normalized_routes,
         "observed_weekly_delta": observed_weekly_delta(start_quota, end_quota, now=now),
         "unavailable_reason": snapshot.unavailable_reason if snapshot else "No provider usage data available",
     }
@@ -187,6 +208,19 @@ def session_model_routes(session_db: Any, worker_session_id: str, *, task: str |
             "reasoning_tokens FROM session_model_usage WHERE " + " AND ".join(clauses),
             params,
         ).fetchall()
+        # Older dispatcher/model paths persisted the worker's main turn with
+        # an empty task dimension even though the lifecycle knows the board
+        # task.  Prefer an exact task match, then fall back only to that legacy
+        # empty dimension (not every row for the session, which could include
+        # title-generation or background-review work).
+        if not rows and task is not None:
+            rows = conn.execute(
+                "SELECT model, billing_provider, billing_base_url, api_call_count, "
+                "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
+                "reasoning_tokens FROM session_model_usage "
+                "WHERE session_id = ? AND (task = '' OR task IS NULL)",
+                (worker_session_id,),
+            ).fetchall()
     except (sqlite3.Error, AttributeError):
         return []
     result = []
@@ -235,7 +269,59 @@ def capture_quota_snapshot(provider: str | None, *, base_url: str | None = None,
         return None, (f"unsupported provider: {normalized or 'unknown'}")
     from agent.account_usage import fetch_account_usage
     snapshot = fetch_account_usage(normalized, base_url=base_url, api_key=api_key)
-    return snapshot, None if snapshot is not None else "provider quota unavailable"
+    if snapshot is None:
+        return None, "provider quota fetch failed or credentials unavailable"
+    return snapshot, snapshot.unavailable_reason
+
+
+def resolve_lifecycle_route(
+    session_db: Any,
+    worker_session_id: str,
+    *,
+    task: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+) -> dict[str, str | None]:
+    """Resolve the route used by terminal quota reporting from persisted rows.
+
+    The runtime object can be absent or stale by terminal time (notably for
+    legacy Kanban workers), so exact task rows and then the safe empty/NULL
+    legacy bucket are authoritative.  Runtime values remain a fallback when
+    persistence has not happened yet.
+    """
+    routes = session_model_routes(session_db, worker_session_id, task=task)
+    selected = next(
+        (route for route in routes if str(route.get("provider") or "").strip().lower() not in {"", "unknown"}),
+        routes[0] if routes else {},
+    )
+    resolved_provider = str(selected.get("provider") or provider or "").strip().lower() or None
+    resolved_model = str(selected.get("model") or model or "").strip() or None
+    return {"provider": resolved_provider, "model": resolved_model}
+
+
+def _snapshot_from_lifecycle_quota(
+    quota: Mapping[str, Any] | None,
+    *,
+    provider: str | None,
+) -> AccountUsageSnapshot | None:
+    """Rehydrate the privacy-safe weekly observation for terminal rendering."""
+    if not quota:
+        return None
+    reason = quota.get("reason")
+    used = _bounded_percent(quota.get("used_percent"))
+    if used is None:
+        return AccountUsageSnapshot(
+            provider=provider or "unknown",
+            source="lifecycle",
+            fetched_at=datetime.now(timezone.utc),
+            unavailable_reason=str(reason or "provider quota unavailable")[:200],
+        )
+    return AccountUsageSnapshot(
+        provider=provider or "unknown",
+        source="lifecycle",
+        fetched_at=datetime.fromtimestamp(float(quota.get("fetched_at") or time.time()), tz=timezone.utc),
+        windows=(AccountUsageWindow(label="Weekly account window", used_percent=used, reset_at=quota.get("reset_at")),),
+    )
 
 
 def build_lifecycle_usage_handoff(*, session_db: Any, profile_home: Any = None,
@@ -268,11 +354,9 @@ def build_lifecycle_usage_handoff(*, session_db: Any, profile_home: Any = None,
             session["elapsed_seconds"] = max(0, int(float(ended_at) - float(run_started_at)))
     except (TypeError, ValueError):
         pass
-    if snapshot is None and end_quota and end_quota.get("reason"):
-        snapshot = AccountUsageSnapshot(
-            provider="unknown", source="lifecycle", fetched_at=datetime.now(timezone.utc),
-            unavailable_reason=str(end_quota["reason"])[:200],
-        )
+    if snapshot is None:
+        resolved = resolve_lifecycle_route(session_db, worker_session_id, task=task)
+        snapshot = _snapshot_from_lifecycle_quota(end_quota, provider=resolved["provider"])
     return build_usage_report(
         snapshot=snapshot,
         session=session,
@@ -462,8 +546,13 @@ def lifecycle_end_quota(*, task_id: str, session_id: str, run_id: str | int,
     store = LifecycleQuotaStore(profile_home or _default_profile_home())
     start = store.get(task_id=task_id, session_id=session_id, run_id=run_id, phase="start") or None
     end = store.get(task_id=task_id, session_id=session_id, run_id=run_id, phase="end") or None
+    normalized = str(provider or "").strip().lower()
+    if end and normalized in SUPPORTED_QUOTA_PROVIDERS and str(end.get("reason") or "").startswith("unsupported provider:"):
+        # A previous bootstrap may have persisted an unknown route before the
+        # model row was flushed.  Never let that stale diagnostic mask a
+        # supported provider at terminal time.
+        end = None
     if end is None:
-        normalized = str(provider or "").lower()
         try:
             snapshot, reason = capture_quota_snapshot(provider, base_url=base_url, api_key=api_key)
             end = _weekly_mapping(snapshot) or {"fetched_at": time.time(), "reason": reason or "quota unavailable"}

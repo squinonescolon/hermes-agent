@@ -20823,12 +20823,21 @@ def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
                 from agent.usage_reporting import (
                     build_lifecycle_usage_handoff,
                     lifecycle_end_quota,
+                    resolve_lifecycle_route,
                 )
                 runtime_agent = getattr(cli, "agent", None)
                 session_db = getattr(runtime_agent, "_session_db", None)
                 session_id = getattr(runtime_agent, "session_id", None) or getattr(cli, "session_id", None)
                 if session_db is not None and session_id:
                     provider = getattr(runtime_agent, "provider", None)
+                    route = resolve_lifecycle_route(
+                        session_db,
+                        session_id,
+                        task=task_id,
+                        provider=provider,
+                        model=getattr(runtime_agent, "model", None),
+                    )
+                    provider = route["provider"]
                     run_started_at = getattr(runtime_agent, "_kanban_run_started_at", None)
                     if run_started_at is None and worker_run_id is not None:
                         row = c.execute(

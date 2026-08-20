@@ -193,7 +193,11 @@ def _attach_usage_metrics(task_id: str, metadata: Optional[dict], /, *, ended_at
     if not session_id:
         return metadata
     try:
-        from agent.usage_reporting import build_lifecycle_usage_handoff, lifecycle_end_quota
+        from agent.usage_reporting import (
+            build_lifecycle_usage_handoff,
+            lifecycle_end_quota,
+            resolve_lifecycle_route,
+        )
         runtime_agent = kw.get("runtime_agent") or kw.get("agent")
         session_db = kw.get("session_db") or getattr(runtime_agent, "_session_db", None)
         if session_db is None:
@@ -216,6 +220,14 @@ def _attach_usage_metrics(task_id: str, metadata: Optional[dict], /, *, ended_at
             except Exception:
                 run_started_at = None
         provider = getattr(runtime_agent, "provider", None) or os.environ.get("HERMES_PROVIDER")
+        route = resolve_lifecycle_route(
+            session_db,
+            session_id,
+            task=task_id,
+            provider=provider,
+            model=getattr(runtime_agent, "model", None),
+        )
+        provider = route["provider"]
         base_url = getattr(runtime_agent, "base_url", None)
         api_key = getattr(runtime_agent, "api_key", None)
         start_quota, end_quota = lifecycle_end_quota(
