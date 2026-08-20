@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 from dataclasses import dataclass
@@ -22,6 +23,14 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _identity_fingerprint(*parts: Any) -> Optional[str]:
+    """Return an equality-only credential identity, never raw credentials."""
+    values = [str(part) for part in parts if part not in (None, "")]
+    if not values:
+        return None
+    return hashlib.sha256("\x1f".join(values).encode()).hexdigest()[:16]
+
+
 @dataclass(frozen=True)
 class AccountUsageWindow:
     label: str
@@ -40,6 +49,7 @@ class AccountUsageSnapshot:
     windows: tuple[AccountUsageWindow, ...] = ()
     details: tuple[str, ...] = ()
     unavailable_reason: Optional[str] = None
+    identity_fingerprint: Optional[str] = None
 
     @property
     def available(self) -> bool:
@@ -564,6 +574,7 @@ def _fetch_codex_account_usage(
         plan=_title_case_slug(payload.get("plan_type")),
         windows=tuple(windows),
         details=tuple(details),
+        identity_fingerprint=_identity_fingerprint("openai-codex", token, account_id, resolved_base_url),
     )
 
 
@@ -776,10 +787,10 @@ def _fetch_anthropic_account_usage() -> Optional[AccountUsageSnapshot]:
     payload = response.json() or {}
     windows: list[AccountUsageWindow] = []
     mapping = (
-        ("five_hour", "Current session"),
-        ("seven_day", "Current week"),
-        ("seven_day_opus", "Opus week"),
-        ("seven_day_sonnet", "Sonnet week"),
+        ("five_hour", "5h account window"),
+        ("seven_day", "Weekly account window"),
+        ("seven_day_opus", "Opus weekly account window"),
+        ("seven_day_sonnet", "Sonnet weekly account window"),
     )
     for key, label in mapping:
         window = payload.get(key) or {}
@@ -810,6 +821,7 @@ def _fetch_anthropic_account_usage() -> Optional[AccountUsageSnapshot]:
         fetched_at=_utc_now(),
         windows=tuple(windows),
         details=tuple(details),
+        identity_fingerprint=_identity_fingerprint("anthropic", token),
     )
 
 
@@ -882,6 +894,7 @@ def _fetch_openrouter_account_usage(base_url: Optional[str], api_key: Optional[s
         fetched_at=_utc_now(),
         windows=tuple(windows),
         details=tuple(details),
+        identity_fingerprint=_identity_fingerprint("openrouter", token, normalized),
     )
 
 

@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
+from typing import Any
 
 from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
 from agent.usage_reporting import (
+    QuotaSnapshotStore,
     build_usage_report,
     observed_weekly_delta,
     opaque_fingerprint,
@@ -10,7 +12,7 @@ from agent.usage_reporting import (
 )
 
 
-def quota(used, *, fetched=1000, reset="reset", fingerprint="opaque"):
+def quota(used: Any, *, fetched: Any = 1000, reset: Any = "reset", fingerprint: Any = "opaque"):
     return {"used_percent": used, "fetched_at": fetched, "reset_at": reset, "fingerprint": fingerprint}
 
 
@@ -50,6 +52,23 @@ def test_delta_suppresses_unsafe_comparisons():
     assert observed_weekly_delta(quota(10), quota(20, reset="new"), now=1100) is None
     assert observed_weekly_delta(quota(10, fetched=0), quota(20), now=2000) is None
     assert observed_weekly_delta(quota("bad"), quota(20), now=1100) is None
+    assert observed_weekly_delta(quota(10, reset=[]), quota(20, reset=[]), now=1100) is None
+    assert observed_weekly_delta(quota(10, fingerprint=None), quota(20, fingerprint=None), now=1100) is None
+
+
+def test_snapshot_store_does_not_turn_malformed_state_into_a_delta(tmp_path):
+    path = tmp_path / "usage-quota-snapshots.json"
+    path.write_text('{"sessions": ["not a mapping"]}', encoding="utf-8")
+    store = QuotaSnapshotStore(path)
+    assert store.get("session") == {}
+    store.record("session", "end", quota(20))
+    assert store.get("session")["end"]["used_percent"] == 20
+
+
+def test_first_read_has_no_lifecycle_start_snapshot(tmp_path):
+    store = QuotaSnapshotStore(tmp_path / "usage.json")
+    # `hermes usage` reads this store but only lifecycle hooks may write start.
+    assert store.get("delayed-session") == {}
 
 
 def test_opaque_fingerprint_does_not_expose_input():

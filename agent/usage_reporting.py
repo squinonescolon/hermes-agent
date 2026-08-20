@@ -82,7 +82,7 @@ def weekly_window(snapshot: AccountUsageSnapshot | None) -> dict[str, Any] | Non
             return {
                 "used_percent": _bounded_percent(window.used_percent),
                 "reset_at": _iso(window.reset_at),
-                "fingerprint": None,
+                "fingerprint": snapshot.identity_fingerprint,
             }
     return None
 
@@ -97,16 +97,29 @@ def observed_weekly_delta(
     """Return a non-attributable delta only when both snapshots are comparable."""
     if not start or not end:
         return None
+    def _valid_reset(value: Any) -> bool:
+        return value is None or isinstance(value, str)
+
+    if not _valid_reset(start.get("reset_at")) or not _valid_reset(end.get("reset_at")):
+        return None
     now = time.time() if now is None else now
     for snapshot in (start, end):
         used = _bounded_percent(snapshot.get("used_percent"))
         fetched = snapshot.get("fetched_at")
-        if used is None or not isinstance(fetched, (int, float)) or now - fetched > max_age_seconds:
+        if (
+            used is None
+            or not isinstance(fetched, (int, float))
+            or not math.isfinite(fetched)
+            or fetched > now
+            or now - fetched > max_age_seconds
+        ):
             return None
-    if start.get("fingerprint") != end.get("fingerprint"):
+    if not start.get("fingerprint") or start.get("fingerprint") != end.get("fingerprint"):
         return None
     start_reset = start.get("reset_at")
     end_reset = end.get("reset_at")
+    if (start_reset is None) != (end_reset is None):
+        return None
     if start_reset and end_reset and start_reset != end_reset:
         return None
     delta = float(end["used_percent"]) - float(start["used_percent"])
@@ -201,11 +214,14 @@ class QuotaSnapshotStore:
         if phase not in {"start", "end"}:
             raise ValueError("phase must be start or end")
         data = self._read()
-        sessions = data.setdefault("sessions", {})
+        sessions = data.get("sessions")
+        if not isinstance(sessions, dict):
+            sessions = {}
+            data["sessions"] = sessions
         sessions.setdefault(str(session_id), {})[phase] = {
             "used_percent": _bounded_percent(quota.get("used_percent")),
             "reset_at": quota.get("reset_at"),
-            "fingerprint": quota.get("fingerprint"),
+            "fingerprint": str(quota.get("fingerprint") or "") or None,
             "fetched_at": quota.get("fetched_at"),
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -214,4 +230,8 @@ class QuotaSnapshotStore:
         temporary.replace(self.path)
 
     def get(self, session_id: str) -> dict[str, Any]:
-        return self._read().get("sessions", {}).get(str(session_id), {})
+        sessions = self._read().get("sessions", {})
+        if not isinstance(sessions, dict):
+            return {}
+        value = sessions.get(str(session_id), {})
+        return value if isinstance(value, dict) else {}

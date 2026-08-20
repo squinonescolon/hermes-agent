@@ -5419,12 +5419,15 @@ def cmd_usage(args):
     quota = weekly_window(snapshot)
     if quota:
         quota["fetched_at"] = time.time()
-        quota["fingerprint"] = opaque_fingerprint(provider, base_url, snapshot.source if snapshot else None)
+        quota["fingerprint"] = (snapshot.identity_fingerprint if snapshot else None) or opaque_fingerprint(
+            provider, base_url, snapshot.source if snapshot else None
+        )
     store = QuotaSnapshotStore(get_hermes_home() / "usage-quota-snapshots.json")
     prior = store.get(session_data["id"]) if session_data else {}
-    if session_data and quota:
-        if not prior.get("start"):
-            store.record(session_data["id"], "start", quota)
+    # A read-only report is not a lifecycle boundary. Never manufacture a
+    # start snapshot on the first delayed report; otherwise this compares
+    # report-time quota against itself and mislabels it as a session delta.
+    if session_data and quota and prior.get("start"):
         store.record(session_data["id"], "end", quota)
     report = build_usage_report(
         snapshot=snapshot,
