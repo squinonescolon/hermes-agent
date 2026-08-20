@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -161,6 +162,113 @@ def build_usage_report(
     return report
 
 
+SUPPORTED_QUOTA_PROVIDERS = frozenset({"openai-codex", "anthropic", "openrouter"})
+
+
+def session_model_routes(session_db: Any, worker_session_id: str, *, task: str | None = None) -> list[dict[str, Any]]:
+    """Read exact persisted per-route counters from an explicit SessionDB.
+
+    This intentionally uses the database connection rather than model-authored
+    prose or in-memory counters.  Older state databases simply return an empty
+    list, keeping the lifecycle handoff backward compatible.
+    """
+    conn = getattr(session_db, "_conn", None)
+    if conn is None or not worker_session_id:
+        return []
+    try:
+        clauses = ["session_id = ?"]
+        params: list[Any] = [worker_session_id]
+        if task is not None:
+            clauses.append("task = ?")
+            params.append(task)
+        rows = conn.execute(
+            "SELECT model, billing_provider, billing_base_url, api_call_count, "
+            "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
+            "reasoning_tokens FROM session_model_usage WHERE " + " AND ".join(clauses),
+            params,
+        ).fetchall()
+    except (sqlite3.Error, AttributeError):
+        return []
+    result = []
+    for row in rows:
+        if hasattr(row, "keys"):
+            get = row.__getitem__
+        else:
+            columns = ("model", "billing_provider", "billing_base_url", "api_call_count", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")
+            mapped = dict(zip(columns, row))
+            get = mapped.__getitem__
+        values = {name: int(get(name) or 0) for name in (
+            "api_call_count", "input_tokens", "output_tokens", "cache_read_tokens",
+            "cache_write_tokens", "reasoning_tokens",
+        )}
+        values["total_tokens"] = sum(values[name] for name in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens"))
+        result.append({
+            "model": str(get("model") or "unknown"),
+            "provider": str(get("billing_provider") or "unknown"),
+            "base_url": str(get("billing_base_url") or ""),
+            "api_calls": values.pop("api_call_count"),
+            **{k.removesuffix("_tokens"): v for k, v in values.items()},
+        })
+    return result
+
+
+def aggregate_session_routes(routes: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    """Sum route counters without treating quota percentages as token usage."""
+    fields = ("api_calls", "input", "output", "cache_read", "cache_write", "reasoning", "total")
+    result = {field: 0 for field in fields}
+    for route in routes:
+        for field in fields:
+            try:
+                result[field] += max(0, int(route.get(field, 0) or 0))
+            except (TypeError, ValueError):
+                continue
+    return result
+
+
+def capture_quota_snapshot(provider: str | None, *, base_url: str | None = None,
+                           api_key: str | None = None) -> tuple[AccountUsageSnapshot | None, str | None]:
+    """Fetch quota only through the three established provider routes."""
+    normalized = str(provider or "").strip().lower()
+    if normalized not in SUPPORTED_QUOTA_PROVIDERS:
+        return None, (f"unsupported provider: {normalized or 'unknown'}")
+    from agent.account_usage import fetch_account_usage
+    snapshot = fetch_account_usage(normalized, base_url=base_url, api_key=api_key)
+    return snapshot, None if snapshot is not None else "provider quota unavailable"
+
+
+def build_lifecycle_usage_handoff(*, session_db: Any, profile_home: Any = None,
+                                  worker_session_id: str, task: str | None = None,
+                                  task_started_at: Any = None, run_started_at: Any = None,
+                                  ended_at: Any = None, routes: Iterable[Mapping[str, Any]] | None = None,
+                                  start_quota: Mapping[str, Any] | None = None,
+                                  end_quota: Mapping[str, Any] | None = None,
+                                  snapshot: AccountUsageSnapshot | None = None) -> dict[str, Any]:
+    """Build the machine-owned payload attached to every terminal handoff."""
+    persisted = list(routes) if routes is not None else session_model_routes(session_db, worker_session_id, task=task)
+    totals = aggregate_session_routes(persisted)
+    session = {
+        "session_id": worker_session_id,
+        "task_id": task,
+        "task_started_at": _iso(task_started_at),
+        "run_started_at": _iso(run_started_at),
+        "ended_at": _iso(ended_at),
+        "elapsed_seconds": None,
+        **totals,
+    }
+    try:
+        if run_started_at is not None and ended_at is not None:
+            session["elapsed_seconds"] = max(0, int(float(ended_at) - float(run_started_at)))
+    except (TypeError, ValueError):
+        pass
+    return build_usage_report(
+        snapshot=snapshot,
+        session=session,
+        route_breakdown=persisted,
+        start_quota=start_quota,
+        end_quota=end_quota,
+    )
+
+
 def render_usage_report(report: Mapping[str, Any]) -> str:
     """Render the report without adding data not present in its JSON schema."""
     lines = [f"Usage ({report.get('availability', 'unavailable')})"]
@@ -235,3 +343,45 @@ class QuotaSnapshotStore:
             return {}
         value = sessions.get(str(session_id), {})
         return value if isinstance(value, dict) else {}
+
+
+class LifecycleQuotaStore:
+    """Small profile-local SQLite store for lifecycle quota observations.
+
+    The table is additive and deliberately contains no credential or account
+    identifiers beyond an opaque equality fingerprint.
+    """
+
+    def __init__(self, profile_home: Any):
+        from pathlib import Path
+        self.path = Path(profile_home) / "state.db"
+
+    def _connect(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path)
+        conn.execute("""CREATE TABLE IF NOT EXISTS kanban_usage_quota (
+            task_id TEXT NOT NULL, session_id TEXT NOT NULL, run_id TEXT NOT NULL,
+            phase TEXT NOT NULL, used_percent REAL, reset_at TEXT,
+            fetched_at REAL, provider TEXT, base_url TEXT, fingerprint TEXT,
+            PRIMARY KEY(task_id, session_id, run_id, phase)
+        )""")
+        return conn
+
+    def record(self, *, task_id: str, session_id: str, run_id: str | int,
+               phase: str, quota: Mapping[str, Any], provider: str | None = None,
+               base_url: str | None = None) -> None:
+        if phase not in {"start", "end"}:
+            raise ValueError("phase must be start or end")
+        conn = self._connect()
+        try:
+            conn.execute("""INSERT OR REPLACE INTO kanban_usage_quota
+                (task_id, session_id, run_id, phase, used_percent, reset_at,
+                 fetched_at, provider, base_url, fingerprint)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
+                    str(task_id), str(session_id), str(run_id), phase,
+                    _bounded_percent(quota.get("used_percent")), quota.get("reset_at"),
+                    quota.get("fetched_at"), provider, base_url, quota.get("fingerprint"),
+                ))
+            conn.commit()
+        finally:
+            conn.close()

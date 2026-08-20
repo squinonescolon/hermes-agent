@@ -25,6 +25,39 @@ from agent.i18n import t
 logger = logging.getLogger("gateway.run")
 
 
+def render_kanban_usage_metrics(payload: Any, *, max_chars: int = 900) -> str:
+    """Render only structured lifecycle metrics for notifications and wakes."""
+    metrics_raw = payload.get("usage_metrics") if isinstance(payload, dict) else None
+    if not isinstance(metrics_raw, dict):
+        return ""
+    metrics: dict[str, Any] = metrics_raw
+    session_raw = metrics.get("session")
+    session: dict[str, Any] = session_raw if isinstance(session_raw, dict) else {}
+    lines = ["Usage metrics (runtime)"]
+    total = session.get("total")
+    if total is not None:
+        try:
+            lines.append(f"Tokens: {int(total):,} (in {int(session.get('input', 0)):,}, out {int(session.get('output', 0)):,})")
+        except (TypeError, ValueError):
+            pass
+    if session.get("api_calls") is not None:
+        lines.append(f"API calls: {int(session.get('api_calls') or 0)}")
+    for route in metrics.get("route_breakdown") or []:
+        if isinstance(route, dict):
+            lines.append(f"Route: {str(route.get('provider', 'unknown'))}/{str(route.get('model', 'unknown'))} — {int(route.get('total', 0) or 0):,} tokens")
+    for window in metrics.get("windows") or []:
+        if isinstance(window, dict) and window.get("label"):
+            used = window.get("used_percent")
+            remaining = window.get("remaining_percent")
+            lines.append(f"{window['label']}: {used:g}% used / {remaining:g}% remaining" if isinstance(used, (int, float)) and isinstance(remaining, (int, float)) else f"{window['label']}: unavailable")
+    delta = metrics.get("observed_weekly_delta")
+    if isinstance(delta, dict):
+        lines.append(f"Observed weekly change: +{float(delta.get('percentage_points', 0)):g} percentage points (not attributable)")
+    if metrics.get("availability") != "available" and metrics.get("unavailable_reason"):
+        lines.append(f"Quota: {str(metrics['unavailable_reason'])[:180]}")
+    return "\n".join(lines)[:max_chars]
+
+
 def _resolve_auto_decompose_settings(
     load_config: Callable[[], Any],
 ) -> "tuple[bool, int]":
@@ -555,6 +588,9 @@ class GatewayKanbanWatchersMixin:
                                 f"✔ {board_tag}{tag}Kanban {sub['task_id']} done"
                                 f" — {title}{handoff}"
                             )
+                            usage_block = render_kanban_usage_metrics(ev.payload)
+                            if usage_block:
+                                msg += "\n" + usage_block
                         elif kind == "blocked":
                             reason = ""
                             if ev.payload and ev.payload.get("reason"):
@@ -815,6 +851,10 @@ class GatewayKanbanWatchersMixin:
                                     "gateway.kanban.wake.handoff",
                                     summary=wake_handoff,
                                 )
+                            for _ev in d["events"]:
+                                _usage_block = render_kanban_usage_metrics(_ev.payload)
+                                if _usage_block:
+                                    _synth += "\n" + _usage_block
                             _synth += "\n\n" + t(
                                 "gateway.kanban.wake.guidance"
                             )

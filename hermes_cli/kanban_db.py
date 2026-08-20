@@ -5537,6 +5537,9 @@ def complete_task(
         # ``metadata["artifacts"]`` — we promote it onto the event so
         # consumers don't have to fetch the run row to find it.
         if isinstance(metadata, dict):
+            usage_metrics = metadata.get("usage_metrics")
+            if isinstance(usage_metrics, dict):
+                completed_payload["usage_metrics"] = usage_metrics
             md_artifacts = metadata.get("artifacts")
             if isinstance(md_artifacts, (list, tuple)):
                 cleaned_artifacts = [
@@ -6249,6 +6252,7 @@ def block_task(
     *,
     reason: Optional[str] = None,
     kind: Optional[str] = None,
+    metadata: Optional[dict] = None,
     expected_run_id: Optional[int] = None,
 ) -> bool:
     """Transition ``running``/``ready`` → ``blocked`` (or route elsewhere).
@@ -6327,17 +6331,19 @@ def block_task(
             run_id = _end_run(
                 conn, task_id,
                 outcome="blocked", status="blocked",
-                summary=reason,
+                summary=reason, metadata=metadata,
             )
             if run_id is None and reason:
                 run_id = _synthesize_ended_run(
                     conn, task_id, outcome="blocked", summary=reason,
+                    metadata=metadata,
                 )
             _append_event(
                 conn, task_id, "dependency_wait",
                 {
                     "reason": reason,
                     "kind": kind,
+                    **({"usage_metrics": metadata["usage_metrics"]} if isinstance(metadata, dict) and isinstance(metadata.get("usage_metrics"), dict) else {}),
                     "source_status": source_status,
                 },
                 run_id=run_id,
@@ -6385,17 +6391,19 @@ def block_task(
             run_id = _end_run(
                 conn, task_id,
                 outcome="blocked", status="blocked",
-                summary=reason,
+                summary=reason, metadata=metadata,
             )
             if run_id is None and reason:
                 run_id = _synthesize_ended_run(
                     conn, task_id, outcome="blocked", summary=reason,
+                    metadata=metadata,
                 )
             _append_event(
                 conn, task_id, "block_loop_detected",
                 {
                     "reason": reason,
                     "kind": kind,
+                    **({"usage_metrics": metadata["usage_metrics"]} if isinstance(metadata, dict) and isinstance(metadata.get("usage_metrics"), dict) else {}),
                     "recurrences": recurrences,
                     "limit": BLOCK_RECURRENCE_LIMIT,
                     "source_status": source_status,
@@ -6439,7 +6447,7 @@ def block_task(
             run_id = _end_run(
                 conn, task_id,
                 outcome="blocked", status="blocked",
-                summary=reason,
+                summary=reason, metadata=metadata,
             )
             # Synthesize a run when blocking a never-claimed task so the
             # reason is preserved in attempt history.
@@ -6448,12 +6456,14 @@ def block_task(
                     conn, task_id,
                     outcome="blocked",
                     summary=reason,
+                    metadata=metadata,
                 )
             _append_event(
                 conn, task_id, "blocked",
                 {
                     "reason": reason,
                     "kind": kind,
+                    **({"usage_metrics": metadata["usage_metrics"]} if isinstance(metadata, dict) and isinstance(metadata.get("usage_metrics"), dict) else {}),
                     "recurrences": recurrences,
                     "source_status": source_status,
                 },

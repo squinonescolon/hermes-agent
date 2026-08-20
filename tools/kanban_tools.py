@@ -180,6 +180,33 @@ def _stamp_worker_session_metadata(
     return stamped
 
 
+def _attach_usage_metrics(task_id: str, metadata: Optional[dict], *, ended_at: Any = None,
+                          **kw) -> Optional[dict]:
+    """Best-effort machine-owned lifecycle metrics, not model-authored prose."""
+    if os.environ.get("HERMES_KANBAN_TASK") != task_id:
+        return metadata
+    session_id = os.environ.get("HERMES_SESSION_ID")
+    if not session_id:
+        return metadata
+    try:
+        from agent.usage_reporting import build_lifecycle_usage_handoff
+        session_db = kw.get("session_db") or getattr(kw.get("agent"), "_session_db", None)
+        if session_db is None:
+            return metadata
+        stamped = dict(metadata or {})
+        stamped["usage_metrics"] = build_lifecycle_usage_handoff(
+            session_db=session_db,
+            worker_session_id=session_id,
+            task=task_id,
+            run_started_at=kw.get("run_started_at"),
+            ended_at=ended_at,
+        )
+        return stamped
+    except Exception:
+        logger.debug("kanban usage metrics unavailable", exc_info=True)
+        return metadata
+
+
 def _enforce_worker_task_ownership(tid: str) -> Optional[str]:
     """Reject worker-driven destructive calls on foreign task IDs.
 
@@ -765,6 +792,9 @@ def _handle_complete(args: dict, **kw) -> str:
                     f"and keep this task alive."
                 )
 
+            metadata = _attach_usage_metrics(
+                tid, metadata, ended_at=__import__("time").time(), **kw
+            )
             try:
                 ok = kb.complete_task(
                     conn, tid,
@@ -865,10 +895,14 @@ def _handle_block(args: dict, **kw) -> str:
                 f"completion judge will evaluate it."
             )
         try:
+            metadata = _attach_usage_metrics(
+                tid, None, ended_at=__import__("time").time(), **kw
+            )
             ok = kb.block_task(
                 conn, tid,
                 reason=reason,
                 kind=kind,
+                metadata=metadata,
                 expected_run_id=_worker_run_id(tid),
             )
             if not ok:
